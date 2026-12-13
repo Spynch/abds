@@ -1,25 +1,200 @@
+x-keeper: &keeper
+  image: clickhouse/clickhouse-keeper:26.7
+  mem_limit: 256m
+  healthcheck:
+    test: ["CMD-SHELL", "echo mntr | nc -w 2 127.0.0.1 9181 | grep -Eq 'zk_server_state[[:space:]]+(leader|follower)'"]
+    interval: 5s
+    timeout: 4s
+    retries: 36
+
+x-clickhouse-env: &clickhouse-env
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+
+x-clickhouse: &clickhouse
+  image: clickhouse/clickhouse-server:26.7
+  mem_limit: 896m
+  depends_on:
+    energosbyt_keeper1: {condition: service_healthy}
+    energosbyt_keeper2: {condition: service_healthy}
+    energosbyt_keeper3: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
+    interval: 10s
+    timeout: 5s
+    retries: 24
+
 services:
-  clickhouse:
-    image: clickhouse/clickhouse-server:26.7
-    env_file: .env.local
+  energosbyt_keeper1:
+    <<: *keeper
+    hostname: energosbyt_keeper1
+    environment: {KEEPER_ID: "1"}
+    volumes:
+      - &keeper-config ./cluster/keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - ./volume/keeper1:/var/lib/clickhouse
+
+  energosbyt_keeper2:
+    <<: *keeper
+    hostname: energosbyt_keeper2
+    environment: {KEEPER_ID: "2"}
+    volumes:
+      - *keeper-config
+      - ./volume/keeper2:/var/lib/clickhouse
+
+  energosbyt_keeper3:
+    <<: *keeper
+    hostname: energosbyt_keeper3
+    environment: {KEEPER_ID: "3"}
+    volumes:
+      - *keeper-config
+      - ./volume/keeper3:/var/lib/clickhouse
+
+  energosbyt_ch1:
+    <<: *clickhouse
+    hostname: energosbyt_ch1
+    environment:
+      <<: *clickhouse-env
+      SHARD: "1"
+      REPLICA: energosbyt_ch1
+    volumes:
+      - &servers ./cluster/remote-servers.xml:/etc/clickhouse-server/config.d/remote-servers.xml:ro
+      - &limits ./cluster/limits.xml:/etc/clickhouse-server/config.d/limits.xml:ro
+      - &profile ./cluster/profile.xml:/etc/clickhouse-server/users.d/profile.xml:ro
+      - ./volume/ch1:/var/lib/clickhouse
     ports:
       - "${CLICKHOUSE_HTTP_PORT}:8123"
       - "${CLICKHOUSE_PORT}:9000"
+
+  energosbyt_ch2:
+    <<: *clickhouse
+    hostname: energosbyt_ch2
+    environment:
+      <<: *clickhouse-env
+      SHARD: "1"
+      REPLICA: energosbyt_ch2
     volumes:
-      - ./volume:/var/lib/clickhouse
+      - *servers
+      - *limits
+      - *profile
+      - ./volume/ch2:/var/lib/clickhouse
+
+  energosbyt_ch3:
+    <<: *clickhouse
+    hostname: energosbyt_ch3
+    environment:
+      <<: *clickhouse-env
+      SHARD: "2"
+      REPLICA: energosbyt_ch3
+    volumes:
+      - *servers
+      - *limits
+      - *profile
+      - ./volume/ch3:/var/lib/clickhouse
+
+  energosbyt_ch4:
+    <<: *clickhouse
+    hostname: energosbyt_ch4
+    environment:
+      <<: *clickhouse-env
+      SHARD: "2"
+      REPLICA: energosbyt_ch4
+    volumes:
+      - *servers
+      - *limits
+      - *profile
+      - ./volume/ch4:/var/lib/clickhouse
+
+  energosbyt_ch5:
+    <<: *clickhouse
+    hostname: energosbyt_ch5
+    environment:
+      <<: *clickhouse-env
+      SHARD: "3"
+      REPLICA: energosbyt_ch5
+    volumes:
+      - *servers
+      - *limits
+      - *profile
+      - ./volume/ch5:/var/lib/clickhouse
+
+  energosbyt_ch6:
+    <<: *clickhouse
+    hostname: energosbyt_ch6
+    environment:
+      <<: *clickhouse-env
+      SHARD: "3"
+      REPLICA: energosbyt_ch6
+    volumes:
+      - *servers
+      - *limits
+      - *profile
+      - ./volume/ch6:/var/lib/clickhouse
+
+  energosbyt_kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    hostname: energosbyt_kafka
+    # Compose creates the host directory as root on Linux.
+    user: "0:0"
+    mem_limit: 1g
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://energosbyt_kafka:9092,EXTERNAL://${KAFKA_HOST}:${KAFKA_PORT}
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: "1"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx448m -XX:ActiveProcessorCount=2"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "${KAFKA_PORT}:29092"
+    volumes:
+      - ./volume/kafka:/var/lib/kafka/data
     healthcheck:
-      test: ["CMD-SHELL", "clickhouse-client --user \"$$CLICKHOUSE_USER\" --password \"$$CLICKHOUSE_PASSWORD\" --query 'SELECT 1'"]
-      interval: 2s
+      test: ["CMD-SHELL", "KAFKA_HEAP_OPTS='-Xmx96m' kafka-topics --bootstrap-server localhost:9092 --list"]
+      interval: 20s
+      timeout: 15s
+      start_period: 30s
+      retries: 12
+
+  energosbyt_kafka_ui:
+    image: provectuslabs/kafka-ui:latest
+    hostname: energosbyt_kafka_ui
+    mem_limit: 512m
+    environment:
+      KAFKA_CLUSTERS_0_NAME: energosbyt
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: energosbyt_kafka:9092
+      JAVA_OPTS: "-Xms64m -Xmx256m -XX:ActiveProcessorCount=2"
+    ports:
+      - "${KAFKA_UI_PORT}:8080"
+    depends_on:
+      energosbyt_kafka: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q UP"]
+      interval: 10s
       timeout: 5s
-      retries: 60
+      retries: 24
+
   app:
     build: .
     env_file: .env.local
     environment:
-      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_HOST: energosbyt_ch1
       CLICKHOUSE_HTTP_PORT: 8123
     ports:
       - "${APP_PORT}:${APP_PORT}"
     depends_on:
-      clickhouse:
-        condition: service_healthy
+      energosbyt_ch1: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from urllib.request import urlopen; urlopen('http://127.0.0.1:$$APP_PORT/ping', timeout=3)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 24

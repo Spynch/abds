@@ -1,249 +1,320 @@
-# ЭнергоСбыт — лабораторная работа №1
+# ЭнергоСбыт — лабораторная работа № 2
 
-Python HTTP-сервис и ClickHouse 26.7: схема «звезда», SCD 1/2/3,
-корректировки показаний и аннулирование установки счётчиков.
-Python использует только стандартную библиотеку; установка pip-пакетов не нужна.
+Сервис хранит справочники, счета, показания и платежи в кластере ClickHouse 26.7.
+У каждого из трёх шардов две реплики. Три узла Keeper координируют репликацию и DDL.
+Показания и платежи поступают через Kafka в режиме KRaft.
 
 ## Запуск
 
-Нужны Docker с Compose 2.20+ (поддержка include), GNU Make и Python 3.10+ на хосте.
-Все параметры подключения находятся в `.env.local`; файл включён в Git.
-Корневой `docker-compose.yml` подключает `compose.services.yml` через `include`
-с `env_file: .env.local`. Поэтому обычные `docker compose logs` и
-`docker compose down -v` также загружают настройки без флага `--env-file`.
-Пароль в нём учебный, публичный. Авторизации HTTP API по условию нет.
+Нужны Docker с Compose 2.20+ (поддержка `include`), GNU Make, Python 3.10+ и доступ
+к сети при первой сборке. Приложение и продюсер запускаются в контейнерах.
+На хосте используется стандартная библиотека Python. В Windows Makefile вызывает
+`py -3`, в Linux — `python3`. Команды ниже выполняются в корне проекта.
+
+Если в PowerShell команда `make` недоступна, можно установить GNU Make
+локально и добавить его в путь текущего сеанса.
+
+```powershell
+py -3 -m pip install --target tmp/tools gnumake==4.4.1
+$env:PATH = (Resolve-Path tmp/tools/bin).Path + ";" + $env:PATH
+```
 
 ```sh
 make run
 make setup
-curl http://localhost:8080/ping
-curl http://localhost:8123/ping
+curl http://localhost:8081/ping
+make streamer-start
+docker compose logs -f streamer
 ```
 
-`make run` собирает приложение и ждёт готовности ClickHouse.
-`make setup` создаёт таблицы, генерирует CSV и загружает их пакетами по 100 000 строк.
-Порты хоста читаются из `.env.local`; внутри Docker используются имя сервиса
-`clickhouse` и его HTTP-порт 8123, как требует схема сети Compose.
-`volume/` хранит данные ClickHouse, `data/` — CSV; обе папки исключены из Git.
+Строка `Delivered` в журнале означает, что брокер подтвердил все сообщения.
+Дайте потребителям дочитать очередь. Панель Consumer lag должна показать нули.
+Дашборд [«ЭнергоСбыт»](http://localhost:3000/d/energosbyt) и оба источника
+данных загружаются автоматически. Для учебного стенда Grafana используются `admin` и `admin`.
 
-| Команда | Назначение |
+| Сервис | Адрес на хосте |
 | --- | --- |
-| `make run` | Запуск ClickHouse и приложения |
-| `make stop` | Остановка контейнеров с сохранением данных |
-| `make gen` | Пересоздание детерминированных CSV |
-| `make load` | Очистка семи таблиц и загрузка CSV |
-| `make setup` | Создание схемы, генерация и загрузка |
-| `make teardown` | Удаление семи таблиц вместе с данными |
-| `make test` | Проверки валидации; интеграционные тесты включаются отдельно |
+| HTTP API | [localhost:8081](http://localhost:8081/ping) |
+| ClickHouse, первая реплика первого шарда | [localhost:8123](http://localhost:8123/ping) по HTTP, `localhost:9000` по нативному протоколу |
+| Kafka | `localhost:9092` |
+| Kafka UI | [localhost:8080](http://localhost:8080) |
+| Prometheus | [localhost:9090](http://localhost:9090/targets) |
+| Grafana | [localhost:3000](http://localhost:3000) |
 
-**Повторный `make load` заменяет данные всех семи таблиц**, включая изменения,
-внесённые через API. Это сознательная стратегия загрузки учебного датасета:
-повторная загрузка не создаёт дублей даже в MergeTree и VersionedCollapsingMergeTree.
-Перед очисткой проверяется наличие всех CSV. Во время загрузки API использовать не следует.
-После ошибки загрузки повторите `make load`; транзакции между таблицами нет.
-`make teardown` оставляет пустую базу и CSV для повторного запуска `make setup`.
+Параметры подключения заданы в [.env.local](.env.local). Порт `8080` занимает
+Kafka UI, поэтому `APP_PORT=8081`. В сети Compose адрес брокера —
+`energosbyt_kafka:9092`, ClickHouse доступен по именам `energosbyt_ch1` … `energosbyt_ch6`.
+Пароли учебные, стенд предназначен для локального запуска.
 
-В Windows без GNU Make эквивалентные команды в PowerShell:
+| Команда | Действие |
+| --- | --- |
+| `make run` | Собрать приложение, поднять 15 сервисов и дождаться готовности |
+| `make schema` | Создать базу, 8 локальных таблиц и 8 Distributed-обёрток на каждом узле |
+| `make kafka-schema` | Создать 6 топиков и 6 пар Kafka-таблиц и материализованных представлений, дождаться назначения партиций |
+| `make gen` | Создать 6 CSV без заголовков в `data/` |
+| `make load` | Заменить данные этих 6 таблиц и дождаться подтверждения от двух реплик |
+| `make setup` | Последовательно выполнить `schema`, `kafka-schema`, `gen`, `load` |
+| `make streamer-start` | Запустить в фоне один проход продюсера |
+| `make streamer-stop` | Остановить продюсер, отправить накопленный пакет и дождаться нулевого отставания потребителей |
+| `make teardown` | Остановить продюсер, удалить таблицы, их метаданные в Keeper, задания DDL, группы и топики лабораторной |
+| `make stop` | Удалить контейнеры проекта с сохранением данных в `volume/` |
 
-```powershell
-docker compose --env-file .env.local up -d --build --wait
-py -3 -m scripts.manage schema
-py -3 -m scripts.generate
-py -3 -m scripts.manage load
-# После работы:
-py -3 -m scripts.manage teardown
-docker compose --env-file .env.local down
-```
+**Повторный запуск.** `make load` проверяет наличие CSV и перезаписывает
+справочники, привязки и счета. Изменения пользователей и привязок через API
+будут сброшены. Показания и платежи при этом сохраняются. Продюсер начинает
+каждый проход с первого дня, повторная отправка удвоит платежи.
+Для чистого прогона на работающем стенде выполните `make teardown`, `make setup`,
+`make streamer-start`. Для завершения без сохранения учебных таблиц выполните
+`make teardown` перед `make stop`. Данные в `volume/` и `data/` исключены из Git.
 
-## Данные и ключи
+## Размещение и версии данных
 
-| Таблица | CSV-строк | Строк с FINAL после загрузки |
-| --- | ---: | ---: |
-| dim_realty | 1 000 | 1 000 |
-| dim_gauges | 1 100 | 1 100 |
-| dim_tariffs | 2 | 2 |
-| dim_users | 1 000 | 1 000 |
-| fact_gauge_bindings | 1 200 | 1 000 |
-| fact_meter_readings | 1 128 880 | 1 096 000 |
-| fact_invoice | 36 000 | 36 000 |
+[Топология](cluster/remote-servers.xml) задаёт `internal_replication=true`.
+При записи через Distributed ClickHouse направляет блок на одну реплику
+шарда, а локальный движок реплицирует его на вторую. Макросы `{shard}`
+и `{replica}` задаются для каждого узла. В Keeper путь таблицы имеет вид
+`/clickhouse/tables/{shard}/имя_таблицы`.
 
-Период: 2023-11-01 — 2026-10-31, включая 29 февраля 2024 года: 1096 дней.
-Ровно 3% показаний имеют дополнительную корректирующую строку.
-Показания накопительные; счета считаются по месячному потреблению, а не по
-накопленному значению. У первых 100 объектов 2025-11-01 заменяется счётчик,
-накопление на новом счётчике начинается с нуля. Замена происходит на границе месяца.
-Тариф меняется 2025-11-01: 550/275 → 620/310 копеек за дневной/ночной кВт·ч.
-Срок оплаты — 10-е число следующего месяца. Все деньги целочисленные.
+У таблиц фактов ключ `(realty_id - 1) % 3`, у справочников — `(id - 1) % 3`.
+Последовательные идентификаторы распределяются равномерно, версии одного
+ключа остаются вместе. Все интервалы единственного тарифа лежат на одном
+шарде. Запросы сервиса идут через `*_dist`. Для выбора актуальной версии
+используется `FINAL`, поэтому ждать фонового слияния не требуется.
 
-- `dim_realty`, `dim_gauges`: MergeTree, `ORDER BY id` для поиска объекта.
-- `dim_users`: ReplacingMergeTree(updated_at), `ORDER BY id`. Пользователь один;
-  ФИО и телефоны обновляются синхронной мутацией всех строк этого id, поэтому
-  старое ФИО не остаётся даже без FINAL, а история телефона ограничена `phone_prev`.
-- `dim_tariffs`: ReplacingMergeTree(updated_at), `ORDER BY (id, valid_from)`.
-  Разные интервалы SCD 2 не схлопываются между собой.
-- `fact_gauge_bindings`: VersionedCollapsingMergeTree(sign, version),
-  `ORDER BY (realty_id, gauge_id)`. Отмена копирует ключ, время и версию установки;
-  следующая установка получает увеличенную версию. Без партиций, чтобы отмена
-  могла схлопнуться с исходной установкой независимо от времени замены.
-- `fact_meter_readings`: ReplacingMergeTree(created_at),
-  `ORDER BY (realty_id, reading_date)`, месячные партиции по reading_date.
-  Смена user/gauge/tariff при корректировке не создаёт вторую запись за дату.
-- `fact_invoice`: MergeTree, `ORDER BY (realty_id, created_at)`, месячные партиции
-  по created_at. Удобны выборки счетов объекта и обслуживание месячных данных.
+| Локальная таблица | CSV-строк | Сортировка и партиционирование |
+| --- | ---: | --- |
+| `dim_realty` | 1 000 | По `id` для поиска объекта |
+| `dim_gauges` | 1 100 | По `id` для проверки существования прибора |
+| `dim_tariffs` | 2 | По `(id, valid_from)`, чтобы версии разных интервалов SCD 2 сохранялись |
+| `dim_users` | 1 000 | По `id`, побеждает максимальный `updated_at` |
+| `fact_gauge_bindings` | 1 200 | По `(realty_id, gauge_id)`, без партиций, чтобы отмена совпала с установкой той же версии |
+| `fact_invoice` | 36 000 | По `(realty_id, deadline)` для связи с платежом, по месяцу `created_at` для отчёта о начислениях |
+| `fact_meter_readings` | Kafka | По `(realty_id, reading_date)` для диапазона дат и корректировок, по месяцу `reading_date` |
+| `fact_payments` | Kafka | По `(realty_id, created_at, invoice_deadline)` для истории объекта, по месяцу `invoice_deadline` для группировки оплат |
 
-Небольшие справочники не партиционируются. Чтение изменяемых данных использует
-`FINAL` и не зависит от фоновых слияний. `OPTIMIZE` для работы API не требуется.
-Время — UTC. Сервис работает одним процессом; записи сериализуются блокировкой.
-Для двух корректировок в одну секунду версия равна максимуму текущего UTC-времени
-и предыдущей версии + 1 секунда. Это устраняет коллизии DateTime.
-Горизонтальное масштабирование записывающего приложения здесь не предусмотрено.
+Справочники маленькие и не требуют партиций. [DDL](sql/schema.sql)
+сохраняет типы колонок первой работы. Для привязок отмена имеет `sign = -1`
+и исходную `version`, новая установка получает следующую версию. После `FINAL`
+активны 1 000 привязок. Время указано в UTC, денежные суммы хранятся в копейках.
+
+### Поток Kafka
+
+[Продюсер](scripts/streamer.py) читает объекты и счета из CSV. За каждый день
+с 1 ноября 2023 года по 31 октября 2026 года он передаёт накопительные показания.
+У первых 100 объектов 1 ноября 2025 года меняется счётчик, накопление начинается
+заново. Для 3 % показаний приходит исправление с большим `created_at`.
+Счета рассчитываются из тех же дневных и ночных приращений. Тариф меняется
+с 550/275 на 620/310 копеек за кВт·ч с 1 ноября 2025 года.
+
+Продюсер чередует события двух потоков и отправляет их пакетами с компрессией LZ4.
+Номер топика равен `(realty_id - 1) % 3 + 1`. В каждом топике одна партиция,
+группа называется `clickhouse_` плюс имя топика. [Материализованные представления](sql/kafka.sql)
+записывают строки в локальные таблицы. Вторая реплика получает их через репликацию.
+
+| Шард | Читатель | Вторая реплика | Топики |
+| --- | --- | --- | --- |
+| 1 | `ch1` | `ch2` | `gauges_shard1`, `payments_shard1` |
+| 2 | `ch3` | `ch4` | `gauges_shard2`, `payments_shard2` |
+| 3 | `ch5` | `ch6` | `gauges_shard3`, `payments_shard3` |
 
 ## HTTP API
 
-Коллекция Postman: `api/energosbyt.postman_collection.json`.
-Переменная `base_url` по умолчанию равна `http://localhost:8080`.
-Коллекция содержит все методы, примеры ответов и проверки статусов.
+В [коллекции Postman](api/energosbyt.postman_collection.json) есть примеры запросов и ответов.
 
 | Метод | Путь | Результат |
 | --- | --- | --- |
-| GET | `/ping` | 200, пустое тело |
-| GET | `/users/{id}` | Собственник, текущий и предыдущий телефоны |
-| PATCH | `/users/{id}` | Изменение fio и/или phone, 204 |
+| GET | `/ping` | 200 и пустое тело |
+| GET | `/realty/{id}/readings?date_from=2026-10-01&date_to=2026-10-31` | Актуальные показания за период с обеими границами, по возрастанию даты |
+| GET | `/realty/{id}/payments?limit=10&offset=0` | Платежи по убыванию `created_at` и общее число платежей объекта |
+| GET | `/realty/{id}/invoices?limit=10&offset=0` | Счета с пагинацией |
 | GET | `/realty/{id}` | Объект недвижимости |
-| POST | `/realty/{id}/readings` | Показание или корректировка, 201 |
-| GET | `/realty/{id}/readings?date_from=2026-10-01&date_to=2026-10-31` | Актуальные показания, границы включительны |
-| GET | `/realty/{id}/invoices?limit=10&offset=0` | Счета по убыванию времени, count до пагинации |
-| GET | `/tariffs?date=2026-10-27` | Версия тарифа: valid_from ≤ date < valid_to |
-| POST | `/realty/{id}/gauges` | Аннулирование установки и новая установка, 201 |
+| GET, PATCH | `/users/{id}` | Данные собственника, изменение ФИО и телефона |
+| GET | `/tariffs?date=2026-10-27` | Тариф на дату, правая граница интервала исключена |
+| POST | `/realty/{id}/gauges` | Замена прибора |
 
-Ошибки возвращаются как `{"message":"..."}`, отсутствующие сущности — 404.
-Пустой список показаний — 200 и `{"readings":[],"count":0}`.
-`limit=0` возвращает пустую страницу, сохраняя общее число счетов.
-Телефон без истории имеет `phone_prev=""`; повтор того же телефона историю не сдвигает.
+Показания и платежи принимаются только из Kafka. Для пагинации по умолчанию
+`limit=10` и `offset=0`, оба параметра целые и неотрицательные. При `limit=0`
+список пуст, `count` сохраняет общее число записей. Некорректные параметры
+дают HTTP 400, неизвестный объект — 404 и `{"message":"Not found"}`.
 
-## Проверка сценариев SCD через HTTP и SQL
+### Изменение собственника
 
-Откройте SQL-консоль (пароль и база берутся из окружения контейнера):
-
-```sh
-docker compose --env-file .env.local exec clickhouse sh -c 'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database "$CLICKHOUSE_DATABASE"'
-```
-
-Следующие примеры выполняются после свежего `make setup`.
-
-### SCD 1: смена ФИО
+`PATCH` сохраняет исходный `created_at` и вставляет в `dim_users_dist` новую
+версию с `updated_at = timestamp(user['updated_at'])`. В пределах одной секунды
+версия увеличивается минимум на секунду. При изменении телефона его предыдущее
+значение переходит в `phone_prev`. Повтор того же номера историю не сдвигает.
+Приложение сериализует изменения внутри одного процесса.
 
 ```sh
-curl -X PATCH http://localhost:8080/users/1 -H 'Content-Type: application/json' -d '{"fio":"New owner name"}'
+curl -X PATCH http://localhost:8081/users/950 -H 'Content-Type: application/json' -d '{"fio":"New name","phone":"+79990000001"}'
+curl -X PATCH http://localhost:8081/users/950 -H 'Content-Type: application/json' -d '{"phone":"+79990000002"}'
 ```
 
-```sql
-SELECT fio FROM dim_users WHERE id = 1;
-SELECT count() FROM dim_users WHERE id = 1 AND fio = 'Owner 1';
-```
-
-Ожидается новое ФИО и 0 строк со старым. Используется `ALTER TABLE ... UPDATE`
-с `mutations_sync=1`; история ФИО не создаётся.
-
-### SCD 3: две смены телефона
+Все SQL-примеры можно выполнить в клиенте на `ch1`.
 
 ```sh
-curl -X PATCH http://localhost:8080/users/1 -H 'Content-Type: application/json' -d '{"phone":"+79990000001"}'
-curl -X PATCH http://localhost:8080/users/1 -H 'Content-Type: application/json' -d '{"phone":"+79990000002"}'
+docker compose exec energosbyt_ch1 sh -c 'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --database energosbyt'
 ```
 
 ```sql
-SELECT phone, phone_prev FROM dim_users FINAL WHERE id = 1;
+SELECT fio, phone, phone_prev, created_at, updated_at
+FROM dim_users_dist FINAL WHERE id = 950;
+
+SELECT count() FROM dim_users_dist FINAL WHERE id = 950 AND fio = 'Owner 950';
 ```
 
-Ожидаются `+79990000002` и `+79990000001`.
+После изменения видны `New name`, `+79990000002`, `+79990000001` и исходный
+`created_at`. Второй запрос возвращает 0. До фонового слияния старые версии
+могут оставаться на диске.
 
-### SCD 2: изменение тарифа с 1 ноября
+## Проверка потока и отказа реплики
 
-```sql
-SELECT id, price_day_kwph, price_night_kwph, valid_from, valid_to
-FROM dim_tariffs FINAL ORDER BY id, valid_from;
-```
+Результаты ниже получены на Docker Desktop. Для ручной проверки используйте
+свежий `make setup` до старта продюсера. Дождитесь записи сообщений в ClickHouse
+после каждой отправки. Для SQL используйте консоль из предыдущего раздела.
 
-Два интервала: до 2025-11-01 и начиная с этой даты. Аналогично сравните
-`GET /tariffs?date=2025-10-31` и `GET /tariffs?date=2025-11-01`.
-Для добавления следующего интервала сначала вставляется обновлённая копия открытой
-версии с новым `valid_to` и большим `updated_at`, затем новая версия с новым
-`valid_from` и `valid_to='2099-01-01 00:00:00'`. Это сохраняет предыдущие цены.
-
-### Пересчёт старого счёта по историческому тарифу
-
-```sql
-SELECT i.created_at, i.price,
-       i.day_kw * t.price_day_kwph + i.night_kw * t.price_night_kwph AS recalculated
-FROM fact_invoice AS i
-INNER JOIN (SELECT * FROM dim_tariffs FINAL) AS t ON i.tariff_id = t.id
-WHERE i.realty_id = 1
-  AND i.created_at >= t.valid_from AND i.created_at < t.valid_to
-ORDER BY i.created_at;
-```
-
-`price = recalculated` для каждого месяца, включая месяцы до изменения тарифа.
-Запрос ничего не изменяет: старые счета остаются в исходной сумме.
-
-### Корректировка показания
+### 1. Маршрутизация и репликация
 
 ```sh
-curl -X POST http://localhost:8080/realty/1/readings -H 'Content-Type: application/json' -d '{"user_id":1,"gauge_id":1001,"tariff_id":1,"reading_date":"2026-10-01","day_kw":1250,"night_kw":300}'
-curl -X POST http://localhost:8080/realty/1/readings -H 'Content-Type: application/json' -d '{"user_id":1,"gauge_id":1001,"tariff_id":1,"reading_date":"2026-10-01","day_kw":1251,"night_kw":301}'
+echo '{"realty_id":1,"user_id":1,"tariff_id":1,"gauge_id":1001,"reading_date":"2026-10-01","day_kw":1250,"night_kw":300,"created_at":"2026-10-01 20:00:00"}' | docker compose exec -T energosbyt_kafka kafka-console-producer --bootstrap-server localhost:9092 --topic gauges_shard1
 ```
 
 ```sql
-SELECT * FROM fact_meter_readings FINAL
+SELECT hostName(), day_kw, night_kw, created_at
+FROM clusterAllReplicas('energosbyt', energosbyt.fact_meter_readings) FINAL
+WHERE realty_id = 1 AND reading_date = '2026-10-01'
+ORDER BY 1;
+```
+
+Получены ровно две строки, по одной на `energosbyt_ch1` и `energosbyt_ch2`.
+На каждой реплике значения равны 1250 и 300.
+
+### 2. Корректировка при отключённой реплике
+
+```sh
+docker compose stop energosbyt_ch2
+echo '{"realty_id":1,"user_id":1,"tariff_id":1,"gauge_id":1001,"reading_date":"2026-10-01","day_kw":1251,"night_kw":301,"created_at":"2026-10-01 21:00:00"}' | docker compose exec -T energosbyt_kafka kafka-console-producer --bootstrap-server localhost:9092 --topic gauges_shard1
+```
+
+На `ch1` проверяем локальную таблицу, пока вторая реплика выключена.
+
+```sql
+SELECT hostName(), day_kw, night_kw, created_at
+FROM fact_meter_readings FINAL
 WHERE realty_id = 1 AND reading_date = '2026-10-01';
 ```
 
-Одна строка, 1251/301. Старые строки не удаляются приложением; до слияния их можно
-увидеть без FINAL. После фонового слияния физически остаётся победившая версия.
-
-### Замена счётчика
+Получена одна строка со значениями 1251 и 301 за 21:00.
+Для запуска существующего контейнера с ожиданием готовности использована команда
 
 ```sh
-curl -X POST http://localhost:8080/realty/1/gauges -H 'Content-Type: application/json' -d '{"gauge_id":1100}'
+docker compose up -d --no-deps --no-recreate --wait energosbyt_ch2
 ```
+
+После запуска повторный запрос из пункта 1 показал исправленные значения
+на обеих репликах. Чтение через HTTP также вернуло ровно одну строку.
+
+```sh
+curl 'http://localhost:8081/realty/1/readings?date_from=2026-10-01&date_to=2026-10-01'
+```
+
+```json
+{"readings":[{"reading_date":"2026-10-01","user_id":1,"tariff_id":1,"gauge_id":1001,"day_kw":1251,"night_kw":301}],"count":1}
+```
+
+### 3. Полный период и отставание потребителей
+
+```sh
+make teardown
+make setup
+make streamer-start
+docker compose logs -f streamer
+make streamer-stop
+docker compose exec -T energosbyt_kafka kafka-consumer-groups --bootstrap-server localhost:9092 --describe --all-groups
+```
+
+За 47,1 с продюсер передал 1 168 480 сообщений, из них 32 880 корректировок.
+Во всех шести группах `CURRENT-OFFSET` совпал с `LOG-END-OFFSET`, `LAG=0`.
 
 ```sql
-SELECT * FROM fact_gauge_bindings WHERE realty_id = 1 ORDER BY version, sign;
-SELECT * FROM fact_gauge_bindings FINAL WHERE realty_id = 1;
+SELECT hostName(), count(), uniqExact(realty_id), uniqExact(toYYYYMM(reading_date))
+FROM clusterAllReplicas('energosbyt', energosbyt.fact_meter_readings) FINAL
+GROUP BY 1 ORDER BY 1;
+
+SELECT hostName(), count(), sum(price)
+FROM clusterAllReplicas('energosbyt', energosbyt.fact_payments)
+GROUP BY 1 ORDER BY 1;
 ```
 
-После FINAL активна одна установка: gauge_id=1100, sign=1, version=3.
-До слияния видна компенсирующая строка с sign=-1 и версией прежней установки.
+| Реплики | Объектов на каждой | Показаний на каждой | Платежей на каждой | Месяцев |
+| --- | ---: | ---: | ---: | ---: |
+| ch1, ch2 | 334 | 366 064 | 13 233 | 36 |
+| ch3, ch4 | 333 | 364 968 | 13 182 | 36 |
+| ch5, ch6 | 333 | 364 968 | 13 185 | 36 |
 
-### DELETE: ошибочная строка с лишним нулём
+`SELECT count() FROM fact_meter_readings_dist FINAL` вернул 1 096 000.
+В `system.replicas` на всех узлах суммарно 48 таблиц с обеими активными
+репликами, очереди пусты.
+
+### 4. Платежи и собираемость
+
+```sh
+curl 'http://localhost:8081/realty/1/payments?limit=1&offset=0'
+```
+
+Первый платёж в ответе — 79 360 копеек от 8 ноября 2026 года, `count=42`.
 
 ```sql
-INSERT INTO fact_invoice VALUES
-(1, 1, 1, 1001, 100, 50, 775000, '2026-12-10', '2026-11-01 00:00:00');
-ALTER TABLE fact_invoice DELETE
-WHERE realty_id = 1 AND created_at = '2026-11-01 00:00:00' AND price = 775000
-SETTINGS mutations_sync = 1;
-SELECT count() FROM fact_invoice
-WHERE realty_id = 1 AND created_at = '2026-11-01 00:00:00' AND price = 775000;
+SELECT sum(price) AS charged, sum(day_kw + night_kw) AS consumption,
+       (SELECT sum(price) FROM fact_payments_dist) AS paid,
+       round(100 * paid / charged, 4) AS percent_paid
+FROM fact_invoice_dist;
+
+SELECT count() AS paid_bills, countIf(n = 1) AS single_payment,
+       countIf(n = 2) AS split_payment, sum(n) AS payments
+FROM (
+    SELECT realty_id, invoice_deadline, count() AS n
+    FROM fact_payments_dist GROUP BY realty_id, invoice_deadline
+);
 ```
 
-Результат 0; существующие счета датасета не затрагиваются.
+Из 36 000 счетов 25 200 оплачены одним платежом, 7 200 — двумя, 3 600
+остались без оплаты. Начислено 5 183 890 800 копеек, поступило 4 665 445 150,
+собираемость составила 89,9989 %. В таблице Grafana оплата относится к месяцу
+выставления счёта. Платежи сначала суммируются по `(realty_id, invoice_deadline)`,
+поэтому при двух платежах начисление учитывается один раз.
 
-## Автоматические проверки
+### 5. Потребление и мониторинг
+
+[Дашборд](monitoring/grafana/dashboards/energosbyt.json) содержит шесть панелей.
+Prometheus показал девять доступных узлов и нулевое отставание шести групп.
+Четыре запроса ClickHouse проверены через API Grafana. Панель распределения
+показала те же три счётчика, что и SQL выше. В панелях потребления и собираемости
+получено по 36 строк, в рейтинге за октябрь 2026 года — 10 объектов.
+
+Потребление считается по разности последних накопительных показаний текущего
+и предыдущего месяцев отдельно для каждого объекта и прибора. Первое показание
+на конец месяца считается от нуля. Сумма за 36 месяцев на панели составила
+10 412 006 кВт·ч и совпала с `sum(day_kw + night_kw)` по счетам.
+
+## Автоматические тесты
 
 ```sh
 make test
-# Интеграционные проверки меняют тестовые объекты 900 и 950:
-make setup
+# На свежем стенде после make setup, до запуска продюсера
 INTEGRATION=1 make test
-# Восстановить исходный датасет перед автогрейдером:
-make load
 ```
 
-PowerShell: `$env:INTEGRATION='1'; py -3 -m unittest discover -s tests -v`.
-Проверяются объёмы после FINAL, суммы всех счетов, SCD 1/3, граница SCD 2,
-корректировка за дату, замена счётчика, ошибки и пагинация.
+В PowerShell для интеграционных тестов задайте `$env:INTEGRATION='1'` перед
+`make test`. Автономные тесты сверяют генерацию, версии и поток за весь период.
+Интеграционные проверяют топологию, реплики, движки, загрузку, HTTP, Kafka
+и доставку контрольных сообщений. Они изменяют данные объектов 900–903
+и пользователя 950, поэтому перед новым прогоном нужны `make teardown` и `make setup`.
 
-`.labrc` содержит `LAB=1`. Исходные `.github/` и `CODEOWNERS` сохранены согласно
-CONTRIBUTING.md. Для сдачи создайте PR из рабочей ветки в main/master своего
-репозитория и дождитесь успешной проверки и ревью преподавателя.
+После очистки в Keeper остаётся пустая служебная очередь DDL с её счётчиком
+и открытые сеансы кластера. Узлы реплицируемых таблиц и задания `query-*`
+удаляются. На Windows Docker Desktop может запретить Kafka переименовать
+открытый каталог раздела при удалении топика. При подтверждённой ошибке
+`AccessDeniedException` и остановленном брокере `make teardown` очищает
+оставшиеся каталоги удалённых учебных разделов, запускает брокер и повторно
+проверяет список топиков.

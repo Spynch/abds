@@ -1,4 +1,7 @@
 *
 !app/
 !app/**
+!scripts/
+!scripts/*.py
 !Dockerfile
+**/__pycache__/

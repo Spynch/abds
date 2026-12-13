@@ -1,3 +1,18 @@
 include:
   - path: compose.services.yml
     env_file: .env.local
+  - path: monitoring/compose.yml
+    env_file: .env.local
+
+services:
+  streamer:
+    profiles: [stream]
+    build:
+      context: .
+      target: streamer
+    environment:
+      KAFKA_HOST: energosbyt_kafka
+      KAFKA_PORT: 9092
+    volumes:
+      - ./data:/service/data:ro
+    stop_grace_period: 30s

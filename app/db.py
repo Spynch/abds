@@ -60,5 +60,6 @@ class Database:
     def insert(self, table, rows):
         """Insert application-owned rows as JSONEachRow."""
         payload = '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows)
-        self.execute(f'INSERT INTO {table} FORMAT JSONEachRow',
+        self.execute(f'INSERT INTO {table} SETTINGS distributed_foreground_insert=1, '
+                     'insert_quorum=2 FORMAT JSONEachRow',
                      payload=payload.encode('utf-8'))
