@@ -6,4 +6,19 @@
             <max_memory_usage>419430400</max_memory_usage>
         </default>
     </profiles>
+    <users>
+        <!-- remote(host, table) connects as default from the cluster entry point. -->
+        <default replace="1">
+            <password></password>
+            <networks>
+                <host>energosbyt_ch1</host>
+            </networks>
+            <profile>readonly</profile>
+            <quota>default</quota>
+            <grants>
+                <query>GRANT SELECT ON energosbyt.fact_meter_readings</query>
+                <query>GRANT SELECT ON energosbyt.fact_payments</query>
+            </grants>
+        </default>
+    </users>
 </clickhouse>

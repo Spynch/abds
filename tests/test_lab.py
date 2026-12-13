@@ -180,6 +180,14 @@ class IntegrationTests(unittest.TestCase):
             f"FROM clusterAllReplicas('energosbyt', {self.db.name}.{table}){final} "
             "WHERE realty_id BETWEEN 901 AND 903 GROUP BY host, realty_id ORDER BY host, realty_id",
             expected)
+        # Direct remote() reads do not inherit credentials from remote_servers.
+        for row in expected:
+            host = row['host']
+            with self.subTest(table=table, host=host):
+                counts = self.db.rows(
+                    f"SELECT count() AS n FROM remote('{host}', {self.db.name}.{table}){final} "
+                    "WHERE realty_id = {id:UInt64}", {'id': row['realty_id']})
+                self.assertEqual(counts, [{'n': row['n']}])
 
     def test_kafka_reading_corrections(self):
         controls = {}
