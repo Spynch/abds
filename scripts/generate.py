@@ -7,15 +7,20 @@ from datetime import date, timedelta
 from pathlib import Path
 
 TABLES = ('dim_realty', 'dim_gauges', 'dim_tariffs', 'dim_users',
-          'fact_gauge_bindings', 'fact_meter_readings', 'fact_invoice')
+          'fact_gauge_bindings', 'fact_invoice')
 START = date(2023, 11, 1)
 END = date(2026, 10, 31)
 REPLACEMENT = date(2025, 11, 1)
 CREATED = '2023-11-01 00:00:00'
 
 
+def consumption(identifier, offset):
+    """Use the same daily increments for the invoice and the Kafka stream."""
+    return 4 + (identifier + offset) % 7, 1 + (identifier + offset) % 4
+
+
 def generate(directory=Path('data')):
-    """Write cumulative readings, corrections, monthly usage and tariff history."""
+    """Write only reference data, installations and monthly invoices."""
     started = time.monotonic()
     directory.mkdir(parents=True, exist_ok=True)
     counts = dict.fromkeys(TABLES, 0)
@@ -50,26 +55,14 @@ def generate(directory=Path('data')):
                 emit('fact_gauge_bindings', [identifier, identifier, CREATED, -1, 1])
                 emit('fact_gauge_bindings', [1000+identifier, identifier,
                                            '2025-11-01 00:00:00', 1, 2])
-            cumulative_day = cumulative_night = monthly_day = monthly_night = 0
+            monthly_day = monthly_night = 0
             for offset, current in enumerate(dates):
-                gauge = 1000+identifier if identifier <= 100 and current >= REPLACEMENT else identifier
-                if identifier <= 100 and current == REPLACEMENT:
-                    cumulative_day = cumulative_night = 0
-                usage_day = 4 + (identifier + offset) % 7
-                usage_night = 1 + (identifier + offset) % 4
-                cumulative_day += usage_day
-                cumulative_night += usage_night
+                usage_day, usage_night = consumption(identifier, offset)
                 monthly_day += usage_day
                 monthly_night += usage_night
-                iso = current.isoformat()
-                corrected = (identifier * 17 + offset * 31) % 100 < 3
-                prefix = [identifier, identifier, 1, gauge, iso]
-                emit('fact_meter_readings', prefix + [cumulative_day + int(corrected),
-                                                     cumulative_night, iso + ' 12:00:00'])
-                if corrected:
-                    emit('fact_meter_readings', prefix + [cumulative_day, cumulative_night,
-                                                         iso + ' 12:00:01'])
                 if current.day == calendar.monthrange(current.year, current.month)[1]:
+                    gauge = 1000+identifier if identifier <= 100 and current >= REPLACEMENT else identifier
+                    iso = current.isoformat()
                     next_month = current + timedelta(days=1)
                     deadline = next_month.replace(day=10).isoformat()
                     price_day, price_night = (550, 275) if current < REPLACEMENT else (620, 310)

@@ -1,0 +1,64 @@
+services:
+  energosbyt_kafka_exporter:
+    image: danielqsj/kafka-exporter:v1.7.0
+    command: ["--kafka.server=energosbyt_kafka:9092"]
+    depends_on:
+      energosbyt_kafka: {condition: service_healthy}
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9308/metrics"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "${PROMETHEUS_PORT}:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../volume/prometheus:/prometheus
+    # Docker creates new bind mounts as root on Linux. Keep the image's service user.
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        su -s /bin/sh -c 'test -w /prometheus' nobody || chown nobody:nobody /prometheus
+        exec su -s /bin/sh -c 'exec /bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus' nobody
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "${GRAFANA_PORT}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_PLUGINS_PREINSTALL_SYNC: grafana-clickhouse-datasource@4.25.0
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/energosbyt.json
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - ../volume/grafana:/var/lib/grafana
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        su -s /bin/sh -c 'test -w /var/lib/grafana' grafana || chown grafana:0 /var/lib/grafana
+        exec su -s /bin/sh -c 'exec /run.sh' grafana
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - test -s /var/lib/grafana/plugins/grafana-clickhouse-datasource/plugin.json && wget -qO /dev/null http://127.0.0.1:3000/api/health
+      interval: 5s
+      timeout: 3s
+      retries: 36

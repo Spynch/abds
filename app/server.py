@@ -32,6 +32,13 @@ def uint(value, name, bits=64, kind='field'):
     return value
 
 
+def parameter(value, name):
+    """Reject malformed or oversized identifiers before integer conversion."""
+    if not re.fullmatch(r'[0-9]{1,20}', value):
+        invalid(name, 'parameter')
+    return uint(int(value), name, kind='parameter')
+
+
 def day(value, name, kind='parameter'):
     """Validate a strict ISO calendar date."""
     if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
@@ -85,12 +92,6 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, 'Not found')
         return rows[0]
 
-    def exists(self, table, identifier):
-        """Check a foreign identifier in an application-owned table."""
-        final = ' FINAL' if table in ('dim_users', 'dim_tariffs') else ''
-        self.one(f'SELECT id FROM {table}{final} WHERE id = {{id:UInt64}} LIMIT 1',
-                 {'id': identifier})
-
     def dispatch(self):
         """Handle a request with centralized exception mapping."""
         try:
@@ -121,17 +122,17 @@ class Handler(BaseHTTPRequestHandler):
             target = day(query.get('date', [''])[0], 'date')
             return 200, self.one(
                 'SELECT id,name,price_day_kwph,price_night_kwph,valid_from,valid_to '
-                'FROM dim_tariffs FINAL WHERE toString(valid_from) <= {date:String} '
+                'FROM dim_tariffs_dist FINAL WHERE toString(valid_from) <= {date:String} '
                 'AND {date:String} < toString(valid_to) ORDER BY id,valid_from DESC LIMIT 1',
                 {'date': target + ' 00:00:00'})
-        match = re.fullmatch(r'/(users|realty)/(\d+)(?:/(readings|invoices|gauges))?', url.path)
+        match = re.fullmatch(r'/(users|realty)/(\d+)(?:/(readings|invoices|payments|gauges))?', url.path)
         if not match:
             raise ApiError(404, 'Not found')
         entity, identifier, resource = match.groups()
-        identifier = uint(int(identifier), 'id', kind='parameter')
+        identifier = parameter(identifier, 'id')
         params = {'id': identifier}
         if entity == 'users' and resource is None:
-            user = self.one('SELECT * FROM dim_users FINAL WHERE id={id:UInt64}', params)
+            user = self.one('SELECT * FROM dim_users_dist FINAL WHERE id={id:UInt64}', params)
             if method == 'GET':
                 return 200, {key: user[key] for key in ('id', 'fio', 'phone', 'phone_prev')}
             if method == 'PATCH':
@@ -141,21 +142,19 @@ class Handler(BaseHTTPRequestHandler):
                 for key in ('fio', 'phone'):
                     if key in body and (not isinstance(body[key], str) or not body[key].strip()):
                         invalid(key)
-                updates = []
+                updated = user.copy()
                 if 'fio' in body:
-                    updates.append('fio={fio:String}')
-                    params['fio'] = body['fio']
+                    updated['fio'] = body['fio']
                 if 'phone' in body and body['phone'] != user['phone']:
-                    updates.extend(['phone={phone:String}', 'phone_prev={previous:String}'])
-                    params.update(phone=body['phone'], previous=user['phone'])
-                if updates:
-                    self.db.execute('ALTER TABLE dim_users UPDATE ' + ','.join(updates) +
-                                    ' WHERE id={id:UInt64} SETTINGS mutations_sync=1', params)
+                    updated.update(phone=body['phone'], phone_prev=user['phone'])
+                if updated != user:
+                    updated['updated_at'] = timestamp(user['updated_at'])
+                    self.db.insert('dim_users_dist', [updated])
                 return 204, None
         if entity != 'realty':
             raise ApiError(404, 'Not found')
         realty = self.one('SELECT id,address,square,type,number,rooms,floor,porch '
-                          'FROM dim_realty WHERE id={id:UInt64}', params)
+                          'FROM dim_realty_dist WHERE id={id:UInt64}', params)
         if resource is None and method == 'GET':
             return 200, realty
         if resource == 'readings' and method == 'GET':
@@ -165,48 +164,39 @@ class Handler(BaseHTTPRequestHandler):
                 invalid('date_from', 'parameter')
             params.update(start=start, end=end)
             rows = self.db.rows('SELECT reading_date,user_id,tariff_id,gauge_id,day_kw,night_kw '
-                                'FROM fact_meter_readings FINAL WHERE realty_id={id:UInt64} '
+                                'FROM fact_meter_readings_dist FINAL WHERE realty_id={id:UInt64} '
                                 'AND toString(reading_date) BETWEEN {start:String} AND {end:String} '
                                 'ORDER BY reading_date', params)
             return 200, {'readings': rows, 'count': len(rows)}
-        if resource == 'readings' and method == 'POST':
-            body = self.body()
-            row = {'realty_id': identifier}
-            for key in ('user_id', 'gauge_id', 'tariff_id', 'day_kw', 'night_kw'):
-                row[key] = uint(body.get(key), key, 32 if key.endswith('_kw') else 64)
-            row['reading_date'] = day(body.get('reading_date'), 'reading_date', 'field')
-            if not '1970-01-01' <= row['reading_date'] <= '2149-06-06':
-                invalid('reading_date')
-            for table, key in (('dim_users', 'user_id'), ('dim_gauges', 'gauge_id'),
-                               ('dim_tariffs', 'tariff_id')):
-                self.exists(table, row[key])
-            old = self.db.rows('SELECT created_at FROM fact_meter_readings FINAL '
-                               'WHERE realty_id={id:UInt64} AND reading_date={date:Date}',
-                               {'id': identifier, 'date': row['reading_date']})
-            row['created_at'] = timestamp(old[0]['created_at'] if old else None)
-            self.db.insert('fact_meter_readings', [row])
-            return 201, None
-        if resource == 'invoices' and method == 'GET':
+        if resource in ('invoices', 'payments') and method == 'GET':
             for key, default in (('limit', '10'), ('offset', '0')):
-                value = query.get(key, [default])[0]
-                if not re.fullmatch(r'[0-9]+', value):
+                values = query.get(key, [default])
+                if len(values) != 1:
                     invalid(key, 'parameter')
-                params[key] = uint(int(value), key, kind='parameter')
-            count = self.one('SELECT count() AS n FROM fact_invoice WHERE realty_id={id:UInt64}', params)['n']
-            rows = self.db.rows('SELECT tariff_id,gauge_id,day_kw,night_kw,price,deadline,created_at '
-                                'FROM fact_invoice WHERE realty_id={id:UInt64} '
-                                'ORDER BY created_at DESC LIMIT {limit:UInt64} OFFSET {offset:UInt64}', params)
-            return 200, {'invoices': rows, 'count': count}
+                params[key] = parameter(values[0], key)
+            if resource == 'payments':
+                table = 'fact_payments_dist'
+                columns = 'price,invoice_deadline,created_at'
+                order = 'created_at DESC,invoice_deadline DESC,price DESC'
+            else:
+                table = 'fact_invoice_dist'
+                columns = 'tariff_id,gauge_id,day_kw,night_kw,price,deadline,created_at'
+                order = 'created_at DESC'
+            source = f'FROM {table} WHERE realty_id={{id:UInt64}}'
+            count = self.one('SELECT count() AS n ' + source, params)['n']
+            rows = self.db.rows(f'SELECT {columns} {source} ORDER BY {order} '
+                                'LIMIT {limit:UInt64} OFFSET {offset:UInt64}', params)
+            return 200, {resource: rows, 'count': count}
         if resource == 'gauges' and method == 'POST':
             gauge = uint(self.body().get('gauge_id'), 'gauge_id')
-            self.exists('dim_gauges', gauge)
-            active = self.db.rows('SELECT * FROM fact_gauge_bindings FINAL '
+            self.one('SELECT id FROM dim_gauges_dist WHERE id={id:UInt64}', {'id': gauge})
+            active = self.db.rows('SELECT * FROM fact_gauge_bindings_dist FINAL '
                                   'WHERE realty_id={id:UInt64} AND sign=1', params)
             version = max((row['version'] for row in active), default=0) + 1
             rows = [dict(row, sign=-1) for row in active]
             rows.append({'gauge_id': gauge, 'realty_id': identifier,
                          'created_at': timestamp(), 'sign': 1, 'version': version})
-            self.db.insert('fact_gauge_bindings', rows)
+            self.db.insert('fact_gauge_bindings_dist', rows)
             return 201, None
         raise ApiError(405, 'Method not allowed')
 

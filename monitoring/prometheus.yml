@@ -1,0 +1,35 @@
+global:
+  scrape_interval: 5s
+  scrape_timeout: 4s
+
+scrape_configs:
+  - job_name: clickhouse
+    metrics_path: /metrics
+    fallback_scrape_protocol: PrometheusText0.0.4
+    static_configs:
+      - targets:
+          - energosbyt_ch1:9363
+          - energosbyt_ch2:9363
+          - energosbyt_ch3:9363
+          - energosbyt_ch4:9363
+          - energosbyt_ch5:9363
+          - energosbyt_ch6:9363
+    relabel_configs: &node_label
+      - source_labels: [__address__]
+        regex: 'energosbyt_(.+):9363'
+        target_label: node
+
+  - job_name: keeper
+    metrics_path: /metrics
+    fallback_scrape_protocol: PrometheusText0.0.4
+    static_configs:
+      - targets:
+          - energosbyt_keeper1:9363
+          - energosbyt_keeper2:9363
+          - energosbyt_keeper3:9363
+    relabel_configs: *node_label
+
+  - job_name: kafka
+    metrics_path: /metrics
+    static_configs:
+      - targets: [energosbyt_kafka_exporter:9308]

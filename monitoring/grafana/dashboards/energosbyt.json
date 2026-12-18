@@ -1,0 +1,251 @@
+{
+  "uid": "energosbyt",
+  "title": "ЭнергоСбыт",
+  "description": "Состояние кластера и потока Kafka за выбранный интервал. Данные по объектам и счетам охватывают все загруженные месяцы.",
+  "tags": ["energosbyt", "ClickHouse", "Kafka"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "time": {"from": "now-15m", "to": "now"},
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Состояние кластера",
+      "description": "Доступность /metrics при последнем опросе Prometheus. Узлы ch1–ch6 образуют три пары реплик, keeper1–keeper3 обслуживают координацию.",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "expr": "up{job=~\"clickhouse|keeper\"}",
+          "legendFormat": "{{node}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "color": {"mode": "thresholds"},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"value": null, "color": "red"}, {"value": 1, "color": "green"}]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {"text": "Нет связи", "color": "red"},
+                "1": {"text": "В сети", "color": "green"}
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "values": false, "fields": ""},
+        "colorMode": "background_solid",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "justifyMode": "center",
+        "orientation": "vertical"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Consumer lag",
+      "description": "Сообщения, которые группы ClickHouse ещё не подтвердили. Группа появляется после первого сохранённого смещения. Отрицательные значения без смещения исключены.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 4, "w": 16, "h": 9},
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "expr": "sum by (consumergroup) (kafka_consumergroup_lag{job=\"kafka\", consumergroup=~\"clickhouse_(gauges|payments)_shard[1-3]\"} >= 0)",
+          "legendFormat": "{{consumergroup}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "decimals": 0,
+          "unit": "locale",
+          "color": {"mode": "palette-classic"},
+          "custom": {
+            "axisLabel": "Сообщения",
+            "drawStyle": "line",
+            "lineInterpolation": "stepAfter",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "max"], "showLegend": true},
+        "tooltip": {"mode": "multi", "sort": "desc"}
+      }
+    },
+    {
+      "id": 4,
+      "title": "Распределение по шардам",
+      "description": "Число актуальных показаний за весь период. Номер шарда возвращает Distributed в поле _shard_num.",
+      "type": "barchart",
+      "gridPos": {"x": 16, "y": 4, "w": 8, "h": 9},
+      "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.25.0",
+          "rawSql": "SELECT concat('Шард ', toString(_shard_num)) AS \"Шард\", count() AS \"Показания\"\nFROM fact_meter_readings_dist FINAL\nGROUP BY _shard_num\nORDER BY _shard_num"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "locale",
+          "decimals": 0,
+          "color": {"mode": "fixed", "fixedColor": "blue"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xField": "Шард",
+        "showValue": "always",
+        "barWidth": 0.7,
+        "legend": {"showLegend": false},
+        "tooltip": {"mode": "single"}
+      }
+    },
+    {
+      "id": 3,
+      "title": "Потребление по месяцам",
+      "description": "Для каждого прибора берётся последнее показание за месяц с учётом корректировок. Из суммы дневного и ночного показаний вычитается предыдущее значение того же прибора. Новый счётчик начинает с нуля.",
+      "type": "barchart",
+      "gridPos": {"x": 0, "y": 13, "w": 24, "h": 9},
+      "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.25.0",
+          "rawSql": "WITH readings AS (\n  SELECT realty_id, gauge_id, toStartOfMonth(reading_date) AS month_start,\n         argMax(toInt64(day_kw + night_kw), reading_date) AS meter_total\n  FROM fact_meter_readings_dist FINAL\n  GROUP BY realty_id, gauge_id, month_start\n), usage_by_meter AS (\n  SELECT realty_id, month_start,\n         meter_total - lag(meter_total, 1, 0) OVER (\n           PARTITION BY realty_id, gauge_id ORDER BY month_start\n         ) AS kwh\n  FROM readings\n)\nSELECT formatDateTime(month_start, '%Y-%m') AS \"Месяц\", sum(kwh) AS \"Потребление\"\nFROM usage_by_meter\nGROUP BY month_start\nORDER BY month_start"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "suffix: кВт·ч",
+          "decimals": 0,
+          "color": {"mode": "fixed", "fixedColor": "green"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "vertical",
+        "xField": "Месяц",
+        "xTickLabelRotation": -45,
+        "barWidth": 0.9,
+        "showValue": "never",
+        "legend": {"showLegend": false},
+        "tooltip": {"mode": "single"}
+      }
+    },
+    {
+      "id": 5,
+      "title": "Собираемость по месяцам",
+      "description": "Платежи суммируются по объекту и сроку оплаты счёта. Месяц определяется датой выставления счёта. Начисления учитываются один раз, включая счета без оплаты.",
+      "type": "table",
+      "gridPos": {"x": 0, "y": 22, "w": 14, "h": 12},
+      "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.25.0",
+          "rawSql": "WITH invoices_by_month AS (\n  SELECT toStartOfMonth(i.created_at) AS bill_month,\n         sum(i.price) AS charged, sum(ifNull(p.amount, 0)) AS paid\n  FROM fact_invoice_dist AS i\n  GLOBAL LEFT JOIN (\n    SELECT realty_id, invoice_deadline, sum(price) AS amount\n    FROM fact_payments_dist\n    GROUP BY realty_id, invoice_deadline\n  ) AS p ON i.realty_id = p.realty_id AND i.deadline = p.invoice_deadline\n  GROUP BY bill_month\n)\nSELECT formatDateTime(bill_month, '%Y-%m') AS \"Месяц счёта\",\n       charged / 100 AS \"Начислено\", paid / 100 AS \"Оплачено\",\n       100.0 * paid / nullIf(charged, 0) AS \"Собираемость\"\nFROM invoices_by_month\nORDER BY bill_month DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {"custom": {"align": "right"}},
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "Месяц счёта"},
+            "properties": [{"id": "custom.align", "value": "left"}]
+          },
+          {
+            "matcher": {"id": "byRegexp", "options": "^(Начислено|Оплачено)$"},
+            "properties": [{"id": "unit", "value": "suffix: ₽"}, {"id": "decimals", "value": 2}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "Собираемость"},
+            "properties": [
+              {"id": "unit", "value": "percent"},
+              {"id": "decimals", "value": 2},
+              {"id": "min", "value": 0},
+              {"id": "max", "value": 100},
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "green"}},
+              {"id": "custom.cellOptions", "value": {"type": "gauge", "mode": "basic", "valueDisplayMode": "text"}}
+            ]
+          }
+        ]
+      },
+      "options": {"showHeader": true, "cellHeight": "sm"}
+    },
+    {
+      "id": 6,
+      "title": "Топ объектов по потреблению",
+      "description": "Десять объектов с наибольшим расходом в последнем месяце, за который получены показания. При смене счётчика складывается расход обоих приборов.",
+      "type": "barchart",
+      "gridPos": {"x": 14, "y": 22, "w": 10, "h": 12},
+      "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "grafana-clickhouse-datasource", "uid": "clickhouse"},
+          "editorType": "sql",
+          "queryType": "table",
+          "format": 1,
+          "pluginVersion": "4.25.0",
+          "rawSql": "WITH readings AS (\n  SELECT realty_id, gauge_id, toStartOfMonth(reading_date) AS month_start,\n         argMax(toInt64(day_kw + night_kw), reading_date) AS meter_total\n  FROM fact_meter_readings_dist FINAL\n  GROUP BY realty_id, gauge_id, month_start\n), usage_by_meter AS (\n  SELECT realty_id, month_start,\n         meter_total - lag(meter_total, 1, 0) OVER (\n           PARTITION BY realty_id, gauge_id ORDER BY month_start\n         ) AS kwh,\n         max(month_start) OVER () AS latest_month\n  FROM readings\n)\nSELECT concat('№ ', toString(realty_id), '  ·  ', formatDateTime(month_start, '%m.%Y')) AS \"Объект\",\n       sum(kwh) AS \"Потребление\"\nFROM usage_by_meter\nWHERE month_start = latest_month\nGROUP BY realty_id, month_start\nORDER BY \"Потребление\" DESC, realty_id\nLIMIT 10"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "suffix: кВт·ч",
+          "decimals": 0,
+          "color": {"mode": "fixed", "fixedColor": "green"}
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xField": "Объект",
+        "showValue": "always",
+        "barWidth": 0.85,
+        "legend": {"showLegend": false},
+        "tooltip": {"mode": "single"}
+      }
+    }
+  ]
+}
